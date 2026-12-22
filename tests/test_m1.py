@@ -4,6 +4,8 @@ import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
+
 from fastapi.testclient import TestClient
 from m1_demo import app as m
 
@@ -12,18 +14,34 @@ B={'X-Demo-User':'student-b'}
 
 class M1Tests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory()
-        m.DB=str(Path(self.tmp.name)/'test.sqlite3')
-        self.oldnow=m.now
-        self.time=datetime(2026,10,21,8,40)
-        m.now=lambda:self.time
-        self.client=TestClient(m.app)
-        self.client.__enter__()
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.time = datetime(2026, 10, 21, 8, 40)
+        self.enterContext(patch.object(m, 'DB', str(Path(directory) / 'test.sqlite3')))
+        self.enterContext(patch.object(m, 'now', lambda: self.time))
+        self.client = self.enterContext(TestClient(m.app))
         self.p={'seat_id':1,'start':'2026-10-21T09:00:00','end':'2026-10-21T11:00:00'}
-    def tearDown(self):
-        self.client.__exit__(None,None,None)
-        m.now=self.oldnow
-        self.tmp.cleanup()
+
+    def test_app_serves_page_and_seed_data(self):
+        page = self.client.get('/')
+        self.assertEqual(page.status_code, 200)
+        for asset in ('/static/style.css', '/static/app.js'):
+            with self.subTest(asset=asset):
+                self.assertIn(asset, page.text)
+                self.assertEqual(self.client.get(asset).status_code, 200)
+
+        meta = self.client.get('/api/meta')
+        self.assertEqual(meta.status_code, 200)
+        self.assertTrue(meta.json()['demo'])
+        self.assertEqual(len(meta.json()['rooms']), 3)
+
+        seats = self.client.get('/api/seats', params={
+            'start': self.p['start'],
+            'end': self.p['end'],
+        })
+        self.assertEqual(seats.status_code, 200)
+        self.assertEqual(len(seats.json()), 72)
+        self.assertTrue(all(seat['available'] for seat in seats.json()))
+
     def test_concurrent_seat_conflict(self):
         def reserve(user):
             return self.client.post('/api/reservations',json=self.p,headers={'X-Demo-User':user}).status_code
@@ -63,11 +81,22 @@ class M1Tests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/reservations').json()[0]['status'],'violated')
         with m.db() as c:self.assertEqual(m.sources(c,m.seatrow(c,1),self.p['start'],self.p['end']),[])
     def test_background_scheduler_without_refresh(self):
-        self.client.post('/api/reservations',json=self.p)
-        self.time=datetime(2026,10,21,9,16)
-        time.sleep(2.5)
+        booking = self.client.post('/api/reservations', json=self.p)
+        self.assertEqual(booking.status_code, 201)
+        booking_id = booking.json()['id']
+        self.time = datetime(2026, 10, 21, 9, 16)
+
+        deadline = time.monotonic() + 10
+        while True:
+            with m.db() as connection:
+                status = connection.execute(
+                    'SELECT status FROM reservations WHERE id=?', (booking_id,),
+                ).fetchone()['status']
+            if status == 'violated' or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(status, 'violated')
         with m.db() as c:
-            self.assertEqual(c.execute('SELECT status FROM reservations').fetchone()[0],'violated')
             self.assertEqual(c.execute("SELECT COUNT(*) FROM messages WHERE kind='violation'").fetchone()[0],1)
     def test_external_sources_idempotency_release(self):
         p={'room_id':1,'start':self.p['start'],'end':self.p['end'],'external_id':'001'}
@@ -81,6 +110,20 @@ class M1Tests(unittest.TestCase):
         self.client.delete('/api/integrations/restrictions/M2/001',headers=ADMIN)
         self.assertEqual(self.client.post('/api/reservations',json=self.p).status_code,201)
         self.assertEqual(self.client.post('/api/integrations/restrictions',headers=ADMIN,json={**p,'source':'M3','external_id':'002'}).status_code,409)
+
+    def test_restriction_conflict_preserves_original_interval(self):
+        endpoint = '/api/integrations/restrictions'
+        original = {
+            'source': 'M2', 'external_id': '001', 'room_id': 1,
+            'start': self.p['start'], 'end': self.p['end'],
+        }
+        updated = {**original, 'start': self.p['end'], 'end': '2026-10-21T12:00:00'}
+        self.assertEqual(self.client.post(endpoint, headers=ADMIN, json=original).status_code, 200)
+        self.assertEqual(self.client.post(endpoint, headers=ADMIN, json=updated).status_code, 409)
+        self.assertEqual(self.client.post('/api/reservations', json=self.p).status_code, 409)
+        adjacent = {**self.p, 'start': updated['start'], 'end': updated['end']}
+        self.assertEqual(self.client.post('/api/reservations', json=adjacent).status_code, 201)
+
     def test_adjacent_and_user_overlap(self):
         self.assertEqual(self.client.post('/api/reservations',json=self.p).status_code,201)
         self.assertEqual(self.client.post('/api/reservations',json={**self.p,'seat_id':2}).status_code,409)
